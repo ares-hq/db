@@ -93,6 +93,25 @@ The regular runner uses no flags; the nightly runner uses `--all-events`.
 Both share the same job lock so ranking runs do not overlap. CI checks
 `dot-preview` and main; it does not deploy the job.
 
+### Optional scheduler progress
+
+When enabled, set `ARES_PROGRESS_FILE=/var/lib/ares/opr-progress.json` in
+the two OPR job services. Keep using their shared job lock. The service user
+must be able to write in `/var/lib/ares`; no permissions change is made by
+the binary. The file is private (0600) and atomically replaced. Without the
+variable, ingestion does not write telemetry. Telemetry failures log once and
+don't affect data ingestion. Scoped team-only audits do not overwrite it.
+
+Snapshots contain `phase`, `attempted`, `total`, `solved`, `skipped` and
+`started_at` (UTC RFC 3339). A finished attempt either solved an event matrix
+or was skipped (no scores, rejected inputs, or source/solver failure). During
+`solving`, the denominator is the selected event list; optional `prior` starts
+a new fixed denominator for older event lookups. `verifying`, `publishing`,
+`completed` and `failed` retain the most recent pass's counts. This is actual
+completed work, not a prediction or elapsed-time percentage. Abrupt process
+termination can leave a stale snapshot: consumers must corroborate whether a
+job is still running. No event codes, team details or credentials are written.
+
 ## Tests
 
 ```bash

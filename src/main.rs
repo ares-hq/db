@@ -3,6 +3,7 @@ mod first_api;
 mod matches;
 mod opr;
 mod processor;
+mod progress;
 mod utils;
 mod year_adapters;
 
@@ -13,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 use crate::config::Config;
 use crate::first_api::FirstApi;
 use crate::processor::Processor;
+use crate::progress::{Phase, Progress};
 use model::first::{self, ApiClient};
 use model::prelude::current_season;
 
@@ -54,15 +56,51 @@ async fn main() -> Result<()> {
 
     tracing::info!("Starting ARES Database Pipeline");
 
-    let config = Config::from_env()?;
+    // Scoped ad hoc audits should not overwrite the scheduler's snapshot.
+    let mut progress = if args.audit_team_only.is_none() {
+        Progress::from_env()
+    } else {
+        None
+    };
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(err) => {
+            if let Some(reporter) = &mut progress {
+                reporter.phase(Phase::Failed);
+            }
+            return Err(err);
+        }
+    };
     tracing::info!("Loaded configuration");
 
-    run_pipeline(args, config, first::BASE_URL)
+    run_pipeline(args, config, first::BASE_URL, progress.as_mut())
         .await
         .map(|_| ())
 }
 
-async fn run_pipeline(args: Args, config: Config, first_url: &str) -> Result<Option<f64>> {
+async fn run_pipeline(
+    args: Args,
+    config: Config,
+    first_url: &str,
+    mut progress: Option<&mut Progress>,
+) -> Result<Option<f64>> {
+    let result = pipeline(args, config, first_url, progress.as_deref_mut()).await;
+    if let Some(reporter) = progress {
+        reporter.phase(if result.is_ok() {
+            Phase::Completed
+        } else {
+            Phase::Failed
+        });
+    }
+    result
+}
+
+async fn pipeline(
+    args: Args,
+    config: Config,
+    first_url: &str,
+    mut progress: Option<&mut Progress>,
+) -> Result<Option<f64>> {
     let api_client = ApiClient::new(
         first_url,
         config.first_username.clone(),
@@ -98,7 +136,9 @@ async fn run_pipeline(args: Args, config: Config, first_url: &str) -> Result<Opt
     }
 
     tracing::info!("Fetching season data for year {}", year);
-    let mut batch = first_api.fetch_season_data(year, all_events).await?;
+    let mut batch = first_api
+        .fetch_season_data(year, all_events, progress.as_deref_mut())
+        .await?;
     tracing::info!(
         "Fetched {} teams, {} match rows",
         batch.teams.len(),
@@ -131,7 +171,7 @@ async fn run_pipeline(args: Args, config: Config, first_url: &str) -> Result<Opt
             .quarantine_failed_event_teams(year, &mut batch)
             .await;
         first_api
-            .complete_team_event_histories(year, &mut batch, &stored)
+            .complete_team_event_histories(year, &mut batch, &stored, progress.as_deref_mut())
             .await;
     }
     let mut season = Processor::merge(&stored, batch.teams);
@@ -159,6 +199,9 @@ async fn run_pipeline(args: Args, config: Config, first_url: &str) -> Result<Opt
         }
         tracing::info!("Dry run complete; no match or team rows written");
         return Ok(audit_opr);
+    }
+    if let Some(reporter) = progress {
+        reporter.phase(Phase::Publishing);
     }
     processor.upsert_changed(&stored, season).await?;
     processor.upsert_matches(&batch.matches).await?;
@@ -283,7 +326,7 @@ mod pipeline_tests {
                 first_username: "fixture-user".into(),
                 first_password: "fixture-password".into(),
             };
-            run_pipeline(args, config, &format!("{}/first/", self.base_url)).await
+            run_pipeline(args, config, &format!("{}/first/", self.base_url), None).await
         }
 
         async fn run_scope(&self) -> Result<Option<f64>> {
@@ -302,7 +345,7 @@ mod pipeline_tests {
                 first_username: "fixture-user".into(),
                 first_password: "fixture-password".into(),
             };
-            run_pipeline(args, config, &format!("{}/first/", self.base_url)).await
+            run_pipeline(args, config, &format!("{}/first/", self.base_url), None).await
         }
 
         async fn run_nightly_preview(&self) -> Result<Option<f64>> {
@@ -322,7 +365,7 @@ mod pipeline_tests {
                 first_username: "fixture-user".into(),
                 first_password: "fixture-password".into(),
             };
-            run_pipeline(args, config, &format!("{}/first/", self.base_url)).await
+            run_pipeline(args, config, &format!("{}/first/", self.base_url), None).await
         }
 
         fn requests(&self) -> Vec<String> {
@@ -435,7 +478,7 @@ mod pipeline_tests {
         )
         .unwrap();
         let batch = FirstApi::new(client)
-            .fetch_season_data(2026, true)
+            .fetch_season_data(2026, true, None)
             .await
             .unwrap();
         assert!(batch.failed_events.is_empty(), "{:?}", batch.failed_events);
@@ -543,5 +586,50 @@ mod pipeline_tests {
         assert!(Args::try_parse_from(["db"]).is_ok());
         assert!(Args::try_parse_from(["db", "--all-events"]).is_ok());
         assert!(Args::try_parse_from(["db", "--all-events", "--force-update"]).is_err());
+    }
+    #[tokio::test]
+    async fn progress_records_completed_and_skipped_loopback_events_on_success_and_failure() {
+        for strict in [false, true] {
+            let fixture = Fixture::with_sources(false, None, Some(Some(701)));
+            let file = progress::tests::TestFile::new();
+            let mut reporter = Progress::new(file.path.clone());
+            let mut cli = vec!["db", "--year", "2026", "--all-events", "--dry-run"];
+            if strict {
+                cli.push("--verify-full-season");
+            }
+            let args = Args::try_parse_from(cli).unwrap();
+            let config = Config {
+                supabase_url: fixture.base_url.clone(),
+                supabase_key: "fixture-secret".into(),
+                first_username: "fixture-user".into(),
+                first_password: "fixture-pass".into(),
+            };
+            let result = run_pipeline(
+                args,
+                config,
+                &format!("{}/first/", fixture.base_url),
+                Some(&mut reporter),
+            )
+            .await;
+            assert_eq!(result.is_err(), strict);
+            let snapshot = file.snapshot();
+            assert_eq!(
+                snapshot["phase"],
+                if strict { "failed" } else { "completed" }
+            );
+            assert_eq!(snapshot["attempted"], 2);
+            assert_eq!(snapshot["total"], 2);
+            assert_eq!(snapshot["solved"], 1);
+            assert_eq!(snapshot["skipped"], 1);
+            assert_eq!(snapshot.as_object().unwrap().len(), 6);
+            let serialized = snapshot.to_string();
+            assert!(!serialized.contains("USHELD") && !serialized.contains("fixture-secret"));
+            assert!(
+                fixture
+                    .requests()
+                    .iter()
+                    .all(|request| request.starts_with("GET "))
+            );
+        }
     }
 }

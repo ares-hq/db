@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all, stream};
 use model::prelude::{Alliance, Event, Match, Team};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -12,6 +12,7 @@ use model::first::{
 
 use crate::matches::MatchRow;
 use crate::opr::{self, Opr};
+use crate::progress::{Phase, Progress};
 use crate::year_adapters::adapter_for_year;
 
 pub struct FirstApi {
@@ -88,7 +89,7 @@ impl FirstApi {
             ));
         }
         started.sort_unstable();
-        let (outcomes, failures) = self.solve_events(year, &started).await;
+        let (outcomes, failures) = self.solve_events(year, &started, None).await;
         if !failures.is_empty() {
             return Err(anyhow!("team coverage failed for: {}", failures.join(", ")));
         }
@@ -125,11 +126,24 @@ impl FirstApi {
         Ok(best)
     }
 
-    pub async fn fetch_season_data(&self, year: i32, all_events: bool) -> Result<SeasonBatch> {
+    pub async fn fetch_season_data(
+        &self,
+        year: i32,
+        all_events: bool,
+        mut progress: Option<&mut Progress>,
+    ) -> Result<SeasonBatch> {
         let events = self.get_events(year, all_events).await?;
         tracing::info!("Processing {} events for season {}", events.len(), year);
 
-        let (outcomes, failed_events) = self.solve_events(year, &events).await;
+        if let Some(reporter) = progress.as_deref_mut() {
+            reporter.begin(Phase::Solving, events.len());
+        }
+        let (outcomes, failed_events) = self
+            .solve_events(year, &events, progress.as_deref_mut())
+            .await;
+        if let Some(reporter) = progress {
+            reporter.phase(Phase::Verifying);
+        }
         let mut matches = Vec::new();
         let mut solved = Vec::with_capacity(outcomes.len());
         for (code, (opr, rows)) in outcomes {
@@ -176,6 +190,7 @@ impl FirstApi {
         year: i32,
         batch: &mut SeasonBatch,
         stored: &HashMap<u32, Team>,
+        mut progress: Option<&mut Progress>,
     ) {
         let needed = missing_events(stored, &batch.teams, &batch.attempted);
         if needed.is_empty() {
@@ -193,7 +208,15 @@ impl FirstApi {
             year,
             "Refreshing prior event OPR for comparison"
         );
-        let (prior, _) = self.solve_events(year, &needed).await;
+        if let Some(reporter) = progress.as_deref_mut() {
+            reporter.begin(Phase::Prior, needed.len());
+        }
+        let (prior, _) = self
+            .solve_events(year, &needed, progress.as_deref_mut())
+            .await;
+        if let Some(reporter) = progress {
+            reporter.phase(Phase::Verifying);
+        }
         let estimates: Vec<_> = prior
             .into_iter()
             .map(|(code, (opr, _))| (code, opr))
@@ -294,22 +317,30 @@ impl FirstApi {
         &self,
         year: i32,
         events: &'a [String],
+        mut progress: Option<&mut Progress>,
     ) -> (Vec<(&'a str, (Opr, Vec<MatchRow>))>, Vec<String>) {
-        let sem = Semaphore::new(16);
-        let outcomes = join_all(events.iter().map(|event_code| {
-            let sem = &sem;
-            async move {
-                let _permit = sem.acquire().await.expect("private semaphore cannot close");
+        let mut pending = stream::iter(events.iter().enumerate())
+            .map(|(index, event_code)| async move {
                 (
+                    index,
                     event_code.as_str(),
                     Self::solve_event(&self.client, event_code, year).await,
                 )
+            })
+            .buffer_unordered(16);
+        let mut outcomes = Vec::with_capacity(events.len());
+        while let Some(outcome) = pending.next().await {
+            if let Some(reporter) = progress.as_deref_mut() {
+                reporter.record(matches!(&outcome.2, Ok(Some(_))));
             }
-        }))
-        .await;
+            outcomes.push(outcome);
+        }
+        // Report in actual completion order but preserve the original result
+        // order used by season aggregation, including equal-OPR tie handling.
+        outcomes.sort_unstable_by_key(|entry| entry.0);
         let mut solved = Vec::with_capacity(outcomes.len());
         let mut failures = Vec::new();
-        for (event_code, result) in outcomes {
+        for (_, event_code, result) in outcomes {
             match result {
                 Ok(Some(outcome)) => solved.push((event_code, outcome)),
                 Ok(None) => {} // No started qualifications; nothing to score.
