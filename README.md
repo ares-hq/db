@@ -11,7 +11,21 @@ Fetches a season from the FIRST API, solves per-team OPR, ranks every team, and 
 
 `matchcode` hashes match identity, never score, so a rescored match updates in place.
 
-`overallOPR` is `auto + teleop`. Endgame and penalties rank on their own axes, penalties ascending.
+`overallOPR` is `auto + teleop`. Endgame and penalties rank on their own axes, penalties ascending. The highest
+current event solve supplies the team’s season figures, not the highest
+earlier snapshot at that event. A lower figure is published only when all
+previously counted events were successfully re-solved. Recent-only runs
+refresh deduplicated prior events within a bounded request budget. If a team's known event history is
+incomplete, retain its previous metrics instead of promoting or demoting
+it. Independently check FIRST event rosters when score feeds fail; only
+unaffected teams can update. If a failed event cannot be mapped confidently
+to teams, preserve the existing OPR table for that run. Qualifying scores
+from independently successful events may still be ingested. The IDs of posted
+qualification results must match the detailed score feed on live and replay
+runs. Started but unposted matches do not block a live update; posted 0–0
+results are real scores. A missing record on one feed rejects the event.
+The same missing match on both feeds cannot be detected without comparing
+against an independently retained list of prior posted matches.
 
 ## Run
 
@@ -30,17 +44,54 @@ cargo run --release --bin db -- --year 2025 --all-events
 |---|---|
 | `--year <YEAR>` | Season. Defaults to the current one, rolling over in August. |
 | `--all-events` | Whole schedule, not just the last week onward. Implied for past seasons. |
-| `--force-update` | Overwrite stored figures even when the stored event was stronger. |
+| `--dry-run` | Read sources and calculate standings without writing any team or match rows. |
+| `--verify-full-season` | Requires `--all-events`. Abort on an event fetch or solve failure, inconsistent posted qualification IDs, or incomplete coverage of a stored team's earlier events. |
+| `--audit-team <NUMBER>` | With `--dry-run`, log the stored and recomputed season figure for one team. |
+| `--audit-team-only <NUMBER>` | With `--dry-run`, read one team and its FIRST-filtered events only; no write path. |
+
+### Auditing a single team
+
+```bash
+cargo run --release --bin db -- --year 2026 --dry-run --audit-team-only 19666
+```
+
+This audit cannot publish anything. It reads one stored team, checks its
+team-filtered FIRST schedule, and reports the previous OPR and the best
+available recomputed event estimate. It verifies every stored attendance
+and rejects incomplete qualifications at any scoped competition. Future
+and unscored events do not contribute. A scoped audit does not substitute
+for a complete season repair.
+
+### Read-only verification of an inflated season value
+
+First point the job at staging credentials (or use a mock/read-only target)
+and run:
+
+```bash
+cargo run --release --bin db -- --year 2026 --all-events --verify-full-season --dry-run --audit-team 19666
+```
+
+Verify the complete replay and review its standings against the official
+qualification results. For the December 10, 2026 fixture, qualifier CNSHQ2
+estimates team 19666 at 314.00 after 12 event matches and 178.85 after all
+35; CNSHQ1 ends at 127.15 after 36. The expected season figure is 178.85.
+If official results change, re-evaluate those expectations. Check posted
+qualification counts independently: matching upstream payloads can still
+both omit an event or match.
+
+The normal scheduled job applies covered updates without manual SQL or
+a force-update bypass. It uses the existing season/match upserts and
+never deletes rows. An intentionally strict dry run is a separate
+verification step and can fail even when a routine mixed run can safely
+refresh unaffected teams.
 
 `RUST_LOG=debug` turns up the logging.
 
-## Deploy
+## Scheduled runs
 
-A batch job, so it runs one-shot on a timer rather than as a supervised loop: recent events every 15 minutes, the whole season nightly. Setup in [`deploy/README.md`](../deploy/README.md).
-
-```bash
-sudo systemctl start ares-db.service
-```
+The regular runner uses no flags; the nightly runner uses `--all-events`.
+Both share the same job lock so ranking runs do not overlap. CI checks
+`dot-preview` and main; it does not deploy the job.
 
 ## Tests
 
