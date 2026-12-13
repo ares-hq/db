@@ -81,24 +81,6 @@ impl Processor {
         Ok(())
     }
 
-    /// Scope a no-write audit to a single season row.
-    pub async fn stored_team(&self, number: u32) -> Result<Option<Team>> {
-        let mut rows: Vec<Team> = self
-            .client
-            .select(
-                &self.table,
-                &[
-                    ("teamNumber", format!("eq.{number}")),
-                    ("limit", "2".into()),
-                ],
-            )
-            .await?;
-        if rows.len() > 1 || rows.first().is_some_and(|team| team.number != number) {
-            anyhow::bail!("unexpected season lookup response for team {number}");
-        }
-        Ok(rows.pop())
-    }
-
     /// Every team already stored for the season.
     pub async fn stored(&self) -> Result<HashMap<u32, Team>> {
         let rows: Vec<Team> = self
@@ -108,36 +90,15 @@ impl Processor {
         Ok(rows.into_iter().map(|t| (t.number, t)).collect())
     }
 
-    pub fn uncovered_stored_teams(
-        stored: &HashMap<u32, Team>,
-        fetched: &HashMap<u32, Team>,
-    ) -> usize {
-        stored
-            .iter()
-            .filter(|(number, previous)| {
-                !previous.events_attended.is_empty()
-                    && !fetched
-                        .get(number)
-                        .is_some_and(|latest| covers_events(previous, latest))
-            })
-            .count()
-    }
-
     /// The whole season: stored rows with this run's teams laid over them.
     pub fn merge(stored: &HashMap<u32, Team>, fetched: HashMap<u32, Team>) -> HashMap<u32, Team> {
         let mut season = stored.clone();
         for (number, mut team) in fetched {
             if let Some(row) = stored.get(&number) {
-                // Check coverage before unioning the historical attendance.
-                // With an incomplete pull, a lower number may just mean the
-                // true best event was absent/unavailable. A complete pull may
-                // lower it, even if a previous solve of the same event spiked.
                 let all_prior_events_resolved = covers_events(row, &team);
                 team.add_events(row.events_attended.clone());
                 team.founded = team.founded.or(row.founded);
                 team.website = team.website.take().or_else(|| row.website.clone());
-                // Preserve the timestamp until upsert_changed actually writes a
-                // changed payload. Re-checking an unchanged result is not a write.
                 team.profile_update = row.profile_update.clone();
                 team.overall_rank = row.overall_rank;
                 team.auto_rank = row.auto_rank;
@@ -404,10 +365,10 @@ mod tests {
 
     #[test]
     fn the_same_event_can_fall_as_more_scores_arrive() {
-        let before = stored(vec![scored(19666, 314.0, &["CNSHQ2"])]);
-        let season = Processor::merge(&before, stored(vec![scored(19666, 178.849, &["CNSHQ2"])]));
-        assert_eq!(season[&19666].overall, 178.849);
-        assert_eq!(season[&19666].events_attended, ["CNSHQ2"]);
+        let before = stored(vec![scored(14584, 314.0, &["USAZTUQ"])]);
+        let season = Processor::merge(&before, stored(vec![scored(14584, 178.849, &["USAZTUQ"])]));
+        assert_eq!(season[&14584].overall, 178.849);
+        assert_eq!(season[&14584].events_attended, ["USAZTUQ"]);
     }
 
     #[test]
@@ -426,29 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn strict_replay_requires_an_estimate_for_all_previously_counted_events() {
-        let before = stored(vec![scored(19666, 314.0, &["CNSHQ1", "CNSHQ2"])]);
-        assert_eq!(
-            Processor::uncovered_stored_teams(&before, &HashMap::new()),
-            1
-        );
-        assert_eq!(
-            Processor::uncovered_stored_teams(
-                &before,
-                &stored(vec![scored(19666, 178.849, &["CNSHQ2"])])
-            ),
-            1,
-        );
-        assert_eq!(
-            Processor::uncovered_stored_teams(
-                &before,
-                &stored(vec![scored(19666, 178.849, &["cnshq1", "CNSHQ2"])]),
-            ),
-            0,
-        );
-    }
-
-    #[test]
     fn a_higher_result_is_also_held_when_previous_events_are_unresolved() {
         let before = stored(vec![scored(1, 50.0, &["STRONG"])]);
         let season = Processor::merge(&before, stored(vec![scored(1, 80.0, &["NEW"])]));
@@ -458,10 +396,10 @@ mod tests {
 
     #[test]
     fn a_complete_but_identical_recheck_does_not_write_the_row() {
-        let mut old = scored(19666, 178.849, &["CNSHQ1", "CNSHQ2"]);
+        let mut old = scored(14584, 178.849, &["USAZQ1", "USAZTUQ"]);
         old.profile_update = Some("2026-12-10T15:30:00Z".into());
         let before = stored(vec![old]);
-        let latest = stored(vec![scored(19666, 178.849, &["CNSHQ1", "CNSHQ2"])]);
+        let latest = stored(vec![scored(14584, 178.849, &["USAZQ1", "USAZTUQ"])]);
         let merged = Processor::merge(&before, latest);
         assert_eq!(changed(&before, merged).count(), 0);
     }
