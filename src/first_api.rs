@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use futures::{StreamExt, future::join_all, stream};
 use model::prelude::{Alliance, Event, Match, Team};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tokio::sync::Semaphore;
 
 use model::first::{
@@ -12,8 +12,15 @@ use model::first::{
 
 use crate::matches::MatchRow;
 use crate::opr::{self, Opr};
-use crate::progress::{Phase, Progress};
+use crate::status::{Phase, RunStatus};
 use crate::year_adapters::adapter_for_year;
+
+const EVENT_CONCURRENCY: usize = 16;
+const TEAM_CONCURRENCY: usize = 8;
+const MAX_PRIOR_EVENTS: usize = 256;
+const MAX_FAILED_EVENTS: usize = 64;
+const MAX_EVENT_ROSTER_PAGES: i64 = 4;
+const MAX_EVENT_ROSTER: usize = 256;
 
 pub struct FirstApi {
     client: ApiClient,
@@ -31,118 +38,23 @@ impl FirstApi {
         Self { client }
     }
 
-    /// Recompute one team's event estimates without touching global rankings.
-    pub async fn audit_team(
-        &self,
-        year: i32,
-        number: u32,
-        previously_attended: &[String],
-    ) -> Result<Option<f64>> {
-        let params = ApiParams::new(vec![year.to_string(), "events".into()])
-            .with_query("teamNumber", number.to_string());
-        let response: EventsResponse = self.client.get(&params).await?;
-        // A team schedule is small. Fail closed if the upstream ignored the
-        // filter instead of accidentally turning this into a global replay.
-        if response.events.len() > 64 {
-            return Err(anyhow!("team-filtered FIRST schedule exceeded 64 events"));
-        }
-        let today = chrono::Utc::now().date_naive();
-        let required: BTreeSet<_> = previously_attended
-            .iter()
-            .map(|code| code.to_ascii_uppercase())
-            .collect();
-        let mut known = BTreeSet::new();
-        let mut started = Vec::new();
-        for event in response.events {
-            let code = event
-                .code
-                .ok_or_else(|| anyhow!("team-filtered FIRST event has no usable code"))?
-                .into_string()
-                .to_ascii_uppercase();
-            if !known.insert(code.clone()) {
-                return Err(anyhow!("duplicate FIRST event {code} for team {number}"));
-            }
-            if !event.type_name.has_matches() {
-                if required.contains(&code) {
-                    return Err(anyhow!("stored event {code} is not a competition in FIRST"));
-                }
-                tracing::info!(event = code, "Audit: non-competition event omitted");
-                continue;
-            }
-            let start = event
-                .date_start
-                .ok_or_else(|| anyhow!("FIRST event {code} has no valid start date"))?;
-            if start.date() > today {
-                if required.contains(&code) {
-                    return Err(anyhow!("stored event {code} is marked future in FIRST"));
-                }
-                tracing::info!(event = code, "Audit: future event omitted");
-                continue;
-            }
-            started.push(code);
-        }
-        let omitted: Vec<_> = required.difference(&known).cloned().collect();
-        if !omitted.is_empty() {
-            return Err(anyhow!(
-                "stored event(s) missing from team-filtered FIRST schedule: {}",
-                omitted.join(", ")
-            ));
-        }
-        started.sort_unstable();
-        let (outcomes, failures) = self.solve_events(year, &started, None).await;
-        if !failures.is_empty() {
-            return Err(anyhow!("team coverage failed for: {}", failures.join(", ")));
-        }
-        let solves: BTreeMap<_, _> = outcomes.into_iter().collect();
-        let mut best: Option<f64> = None;
-        for event in &started {
-            let Some((estimate, _)) = solves.get(event.as_str()) else {
-                if required.contains(event) {
-                    return Err(anyhow!("stored event {event} has no posted qualifiers"));
-                }
-                tracing::info!(event, "Audit: no posted qualifiers");
-                continue;
-            };
-            let Some((_, [auto, teleop, ..])) = estimate.iter().find(|&(team, _)| team == number)
-            else {
-                if required.contains(event) {
-                    return Err(anyhow!(
-                        "stored event {event} has no valid solve for team {number}"
-                    ));
-                }
-                tracing::info!(
-                    event,
-                    "Audit: no posted qualification estimate for this team"
-                );
-                continue;
-            };
-            let current = auto + teleop;
-            if !current.is_finite() {
-                return Err(anyhow!("non-finite OPR in {event} for team {number}"));
-            }
-            best = Some(best.map_or(current, |previous| previous.max(current)));
-            tracing::info!(event, opr = current, "Audit: verified event estimate");
-        }
-        Ok(best)
-    }
-
     pub async fn fetch_season_data(
         &self,
         year: i32,
         all_events: bool,
-        mut progress: Option<&mut Progress>,
+        mut progress: Option<&mut RunStatus>,
     ) -> Result<SeasonBatch> {
         let events = self.get_events(year, all_events).await?;
         tracing::info!("Processing {} events for season {}", events.len(), year);
 
         if let Some(reporter) = progress.as_deref_mut() {
-            reporter.begin(Phase::Solving, events.len());
+            reporter.begin(Phase::Solving, events.len()).await;
         }
         let (outcomes, failed_events) = self
             .solve_events(year, &events, progress.as_deref_mut())
             .await;
         if let Some(reporter) = progress {
-            reporter.phase(Phase::Verifying);
+            reporter.phase(Phase::Verifying).await;
         }
         let mut matches = Vec::new();
         let mut solved = Vec::with_capacity(outcomes.len());
@@ -183,20 +95,19 @@ impl FirstApi {
         })
     }
 
-    /// Refresh only missing previously counted events of teams in this batch.
-    /// Deduplicate requests and never retry failed events in the same run.
+    /// Re-solves stored events this run skipped, once each, for teams in the batch.
     pub async fn complete_team_event_histories(
         &self,
         year: i32,
         batch: &mut SeasonBatch,
         stored: &HashMap<u32, Team>,
-        mut progress: Option<&mut Progress>,
+        mut progress: Option<&mut RunStatus>,
     ) {
         let needed = missing_events(stored, &batch.teams, &batch.attempted);
         if needed.is_empty() {
             return;
         }
-        if needed.len() > 256 {
+        if needed.len() > MAX_PRIOR_EVENTS {
             tracing::warn!(
                 events = needed.len(),
                 "Prior event replay cap exceeded; retaining teams without complete history"
@@ -209,23 +120,19 @@ impl FirstApi {
             "Refreshing prior event OPR for comparison"
         );
         if let Some(reporter) = progress.as_deref_mut() {
-            reporter.begin(Phase::Prior, needed.len());
+            reporter.begin(Phase::Prior, needed.len()).await;
         }
         let (prior, _) = self
             .solve_events(year, &needed, progress.as_deref_mut())
             .await;
         if let Some(reporter) = progress {
-            reporter.phase(Phase::Verifying);
+            reporter.phase(Phase::Verifying).await;
         }
         let estimates: Vec<_> = prior
             .into_iter()
             .map(|(code, (opr, _))| (code, opr))
             .collect();
 
-        // Use this run's roster information, but compare the old and current
-        // solves separately; historical data should not replace recent metrics
-        // before the actual OPR comparison. Ignore teams seen only in this
-        // supplemental fetch (the normal full-season pass handles those).
         for (number, previous) in merge_events(&batch.teams, &estimates) {
             let Some(current) = batch.teams.get_mut(&number) else {
                 continue;
@@ -240,20 +147,18 @@ impl FirstApi {
         }
     }
 
-    /// A score failure is irrelevant only if FIRST's independent event
-    /// roster excludes the team. When that roster cannot be trusted, keep all
-    /// candidate team figures at last known good rather than publishing guesses.
+    /// Drops teams on a failed event's roster; drops every team if any roster is unknown.
     pub async fn quarantine_failed_event_teams(&self, year: i32, batch: &mut SeasonBatch) {
         if batch.failed_events.is_empty() || batch.teams.is_empty() {
             return;
         }
-        if batch.failed_events.len() > 64 {
+        if batch.failed_events.len() > MAX_FAILED_EVENTS {
             tracing::warn!("Too many failed events for bounded team checks; retaining stored OPR");
             batch.teams.clear();
             return;
         }
 
-        let sem = Semaphore::new(8);
+        let sem = Semaphore::new(TEAM_CONCURRENCY);
         let rosters = join_all(batch.failed_events.iter().map(|event| {
             let sem = &sem;
             async move {
@@ -284,13 +189,10 @@ impl FirstApi {
     async fn fetch_failed_event_roster(&self, year: i32, event: &str) -> Result<HashSet<u32>> {
         let mut numbers = HashSet::new();
         let mut total = None;
-        for page in 1..=4 {
-            let params = ApiParams::new(vec![year.to_string(), "teams".into()])
-                .with_query("eventCode", event.to_owned())
-                .with_query("page", page.to_string());
-            let roster: TeamsResponse = self.client.get(&params).await?;
+        for page in 1..=MAX_EVENT_ROSTER_PAGES {
+            let roster = self.fetch_team_page(year, page, Some(event)).await?;
             let page_total = roster.page_total.unwrap_or(1);
-            if !(1..=4).contains(&page_total)
+            if !(1..=MAX_EVENT_ROSTER_PAGES).contains(&page_total)
                 || total.is_some_and(|known| known != page_total)
                 || roster.teams.is_empty()
             {
@@ -302,7 +204,7 @@ impl FirstApi {
                     .team_number
                     .filter(|&number| number > 0)
                     .ok_or_else(|| anyhow!("missing team number in event roster"))?;
-                if !numbers.insert(number) || numbers.len() > 256 {
+                if !numbers.insert(number) || numbers.len() > MAX_EVENT_ROSTER {
                     return Err(anyhow!("duplicate or unexpectedly broad event roster"));
                 }
             }
@@ -317,7 +219,7 @@ impl FirstApi {
         &self,
         year: i32,
         events: &'a [String],
-        mut progress: Option<&mut Progress>,
+        mut progress: Option<&mut RunStatus>,
     ) -> (Vec<(&'a str, (Opr, Vec<MatchRow>))>, Vec<String>) {
         let mut pending = stream::iter(events.iter().enumerate())
             .map(|(index, event_code)| async move {
@@ -327,23 +229,22 @@ impl FirstApi {
                     Self::solve_event(&self.client, event_code, year).await,
                 )
             })
-            .buffer_unordered(16);
+            .buffer_unordered(EVENT_CONCURRENCY);
         let mut outcomes = Vec::with_capacity(events.len());
         while let Some(outcome) = pending.next().await {
             if let Some(reporter) = progress.as_deref_mut() {
-                reporter.record(matches!(&outcome.2, Ok(Some(_))));
+                reporter.record(matches!(&outcome.2, Ok(Some(_)))).await;
             }
             outcomes.push(outcome);
         }
-        // Report in actual completion order but preserve the original result
-        // order used by season aggregation, including equal-OPR tie handling.
+        // Season merging breaks equal-OPR ties by input order.
         outcomes.sort_unstable_by_key(|entry| entry.0);
         let mut solved = Vec::with_capacity(outcomes.len());
         let mut failures = Vec::new();
         for (_, event_code, result) in outcomes {
             match result {
                 Ok(Some(outcome)) => solved.push((event_code, outcome)),
-                Ok(None) => {} // No started qualifications; nothing to score.
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(event = event_code, error = %err, "Skipping event");
                     failures.push(event_code.to_owned());
@@ -367,7 +268,7 @@ impl FirstApi {
         missing.sort_unstable();
         missing.dedup();
 
-        let sem = Semaphore::new(8);
+        let sem = Semaphore::new(TEAM_CONCURRENCY);
         let fetched = join_all(missing.into_iter().map(|number| {
             let sem = &sem;
             async move {
@@ -390,16 +291,16 @@ impl FirstApi {
 
     /// Paged 500 at a time.
     async fn fetch_team_roster(&self, year: i32) -> Result<HashMap<u32, Team>> {
-        let first = self.fetch_team_page(year, 1).await?;
+        let first = self.fetch_team_page(year, 1, None).await?;
         let page_total = first.page_total.unwrap_or(1).max(1);
 
         let mut pages = vec![first];
-        let sem = Semaphore::new(8);
+        let sem = Semaphore::new(TEAM_CONCURRENCY);
         let rest = join_all((2..=page_total).map(|page| {
             let sem = &sem;
             async move {
                 let _permit = sem.acquire().await.ok()?;
-                match self.fetch_team_page(year, page).await {
+                match self.fetch_team_page(year, page, None).await {
                     Ok(v) => Some(v),
                     Err(err) => {
                         tracing::warn!(page, error = %err, "Skipping team roster page");
@@ -419,10 +320,19 @@ impl FirstApi {
             .collect())
     }
 
-    async fn fetch_team_page(&self, year: i32, page: i64) -> Result<TeamsResponse> {
-        let params = ApiParams::new(vec![year.to_string(), "teams".to_owned()])
-            .with_query("page", page.to_string());
-        self.client.get(&params).await
+    async fn fetch_team_page(
+        &self,
+        year: i32,
+        page: i64,
+        event: Option<&str>,
+    ) -> Result<TeamsResponse> {
+        let mut params = ApiParams::new(vec![year.to_string(), "teams".to_owned()]);
+        if let Some(event) = event {
+            params = params.with_query("eventCode", event);
+        }
+        self.client
+            .get(&params.with_query("page", page.to_string()))
+            .await
     }
 
     async fn get_events(&self, year: i32, all_events: bool) -> Result<Vec<String>> {
@@ -559,9 +469,7 @@ fn is_posted(m: &MatchInfo) -> bool {
             .is_some_and(|stamp| !stamp.trim().is_empty())
 }
 
-/// During live ingestion, started-but-unposted matches are not results.
-/// Refuse the entire event when the independent feeds disagree on posted
-/// qualification IDs; a smaller partial join must not overwrite our rankings.
+/// Posted qualifiers and score details must cover the same match IDs, or the event is rejected.
 fn aligned_qualifiers<'a>(
     matches: &'a [MatchInfo],
     scores: &'a [MatchScore],
@@ -571,9 +479,7 @@ fn aligned_qualifiers<'a>(
         .iter()
         .filter(|m| m.tournament_level == Level::Qualification)
         .collect();
-    // Older feeds can omit posting timestamps entirely. Only use the historical
-    // played-match fallback with evidence from *both* feeds and exact coverage
-    // of all started qualifiers; never fall back on a partially stamped feed.
+    // Pre-2026 feeds may lack post times entirely: then started qualifiers count.
     let legacy = year < 2026 && !scores.is_empty() && !qualifiers.iter().any(|m| is_posted(m));
     let eligible: Vec<_> = qualifiers
         .into_iter()
