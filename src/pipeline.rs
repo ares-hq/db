@@ -173,7 +173,12 @@ mod tests {
                         _ => ("405 Method Not Allowed", json!({})),
                     };
                     let body = payload.to_string();
-                    write!(socket, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    // A client may hang up when a sibling request fails first.
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                 }
             });
             Self {
